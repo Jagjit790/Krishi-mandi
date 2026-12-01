@@ -132,10 +132,19 @@ async function nominatimRequest(url) {
       });
 
       if (!response.ok) {
-        throw new Error(
-          `Location service returned HTTP ${response.status}.`
-        );
-      }
+  const responseBody = await response.text();
+
+  console.error("Nominatim API Error:", {
+    status: response.status,
+    statusText: response.statusText,
+    body: responseBody.slice(0, 1000),
+    retryAfter: response.headers.get("retry-after"),
+  });
+
+  throw new Error(
+    `Location service returned HTTP ${response.status}.`
+  );
+}
 
       return await response.json();
     } catch (error) {
