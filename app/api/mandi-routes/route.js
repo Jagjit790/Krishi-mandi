@@ -1,27 +1,87 @@
 
 import { NextResponse } from "next/server";
 
-const USER_AGENT =
-  "KrishiSaathiMandiFinder/1.0 (student project)";
+const USER_AGENT = "KrishiSaathiMandiFinder/1.0 (student project)";
 
-const geocodeCache = new Map();
-let lastNominatimRequestAt = 0;
-
-const NOMINATIM_TIMEOUT = 15000;
+const LOCATIONIQ_BASE_URL = "https://us1.locationiq.com/v1";
+const LOCATIONIQ_TIMEOUT = 15000;
 const OSRM_TIMEOUT = 20000;
+
+const CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_CACHE_ENTRIES = 500;
+const LOCATIONIQ_REQUEST_INTERVAL = 1100;
+
+// In-memory cache for geocoding results.
+const geocodeCache = new Map();
+
+// Request queue and throttling for LocationIQ.
+let lastLocationIQRequestAt = 0;
+let locationIQQueue = Promise.resolve();
+
+// --------------------------------------------------
+// UTILITY FUNCTIONS
+// --------------------------------------------------
 
 const sleep = (ms) =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitForNominatim() {
-  const delay = Math.max(
-    0,
-    1100 - (Date.now() - lastNominatimRequestAt)
-  );
+async function waitForLocationIQ() {
+  const request = locationIQQueue.then(async () => {
+    const delay = Math.max(
+      0,
+      LOCATIONIQ_REQUEST_INTERVAL -
+        (Date.now() - lastLocationIQRequestAt)
+    );
 
-  if (delay > 0) await sleep(delay);
+    if (delay > 0) {
+      await sleep(delay);
+    }
 
-  lastNominatimRequestAt = Date.now();
+    lastLocationIQRequestAt = Date.now();
+  });
+
+  locationIQQueue = request.catch(() => {});
+
+  return request;
+}
+
+function getCachedValue(key) {
+  const cached = geocodeCache.get(key);
+
+  if (!cached) return null;
+
+  if (cached.expiresAt <= Date.now()) {
+    geocodeCache.delete(key);
+    return null;
+  }
+
+  return cached.value;
+}
+
+function setCachedValue(key, value) {
+  // Remove expired entries.
+  for (const [cacheKey, cached] of geocodeCache) {
+    if (cached.expiresAt <= Date.now()) {
+      geocodeCache.delete(cacheKey);
+    }
+  }
+
+  // Keep the cache size limited.
+  if (
+    geocodeCache.size >= MAX_CACHE_ENTRIES &&
+    !geocodeCache.has(key)
+  ) {
+    const oldestKey = geocodeCache.keys().next().value;
+
+    if (oldestKey) {
+      geocodeCache.delete(oldestKey);
+    }
+  }
+
+  geocodeCache.set(key, {
+    value,
+    expiresAt: Date.now() + CACHE_TTL,
+  });
 }
 
 function parseCoordinates(value) {
@@ -66,8 +126,14 @@ function simplifyPlaceName(value) {
     .trim();
 }
 
-// Search specific market-yard names before trying general place names.
+// --------------------------------------------------
+// MANDI SEARCH ALTERNATIVES
+// --------------------------------------------------
+
+// Search specific market-yard names before trying
+// general place names.
 // These are search alternatives, not assumed coordinates.
+
 function getMarketSearchNames(place) {
   const key = normalizeKey(place);
 
@@ -114,64 +180,129 @@ function getMarketSearchNames(place) {
   return [];
 }
 
-async function nominatimRequest(url) {
+// --------------------------------------------------
+// LOCATIONIQ API INTEGRATION
+// --------------------------------------------------
+
+async function locationIQRequest(endpoint, params) {
+  const apiKey = process.env.LOCATIONIQ_API_KEY;
+
+  if (!apiKey) {
+    throw new Error(
+      "LocationIQ API key is missing. Configure LOCATIONIQ_API_KEY in the server environment."
+    );
+  }
+
   let lastError;
 
-  // Retry once on a temporary connection failure.
+  // Retry once for network errors and server-side failures.
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await waitForNominatim();
+      await waitForLocationIQ();
 
-      const response = await fetch(url, {
+      const url = new URL(
+        `${LOCATIONIQ_BASE_URL}/${endpoint}`
+      );
+
+      url.searchParams.set("key", apiKey);
+      url.searchParams.set("format", "json");
+
+      for (const [key, value] of Object.entries(params)) {
+        url.searchParams.set(key, String(value));
+      }
+
+      const response = await fetch(url.toString(), {
         headers: {
           "User-Agent": USER_AGENT,
           "Accept-Language": "en",
         },
         cache: "no-store",
-        signal: AbortSignal.timeout(NOMINATIM_TIMEOUT),
+        signal: AbortSignal.timeout(LOCATIONIQ_TIMEOUT),
       });
 
+      const responseText = await response.text();
+
+      let data;
+
+      try {
+        data = JSON.parse(responseText);
+      } catch {
+        data = null;
+      }
+
       if (!response.ok) {
-  const responseBody = await response.text();
+        const providerMessage =
+          data?.error ||
+          data?.message ||
+          responseText.slice(0, 300) ||
+          response.statusText;
 
-  console.error("Nominatim API Error:", {
-    status: response.status,
-    statusText: response.statusText,
-    body: responseBody.slice(0, 1000),
-    retryAfter: response.headers.get("retry-after"),
-  });
+        const error = new Error(
+          `LocationIQ returned HTTP ${response.status}: ${providerMessage}`
+        );
 
-  throw new Error(
-    `Location service returned HTTP ${response.status}.`
-  );
-}
+        // Do not retry authentication, validation,
+        // or rate-limit errors.
+        if (
+          response.status < 500 ||
+          response.status === 501 ||
+          response.status === 503
+        ) {
+          throw error;
+        }
 
-      return await response.json();
+        throw error;
+      }
+
+      if (!data) {
+        throw new Error(
+          "LocationIQ returned an invalid JSON response."
+        );
+      }
+
+      if (data.error) {
+        throw new Error(
+          `LocationIQ error: ${data.error}`
+        );
+      }
+
+      return data;
     } catch (error) {
       lastError = error;
 
+      // Do not retry client-side errors.
+      if (
+        error.message?.includes("HTTP 4") ||
+        error.message?.includes("API key is missing")
+      ) {
+        break;
+      }
+
       if (attempt === 0) {
-        await sleep(1200);
+        await sleep(1000);
       }
     }
   }
 
   throw new Error(
-    `Map lookup failed: ${lastError?.message || "Unknown network error"}`
+    `Location lookup failed: ${
+      lastError?.message || "Unknown error"
+    }`
   );
 }
 
+// --------------------------------------------------
+// FORWARD GEOCODING
+// Mandi / village name -> Coordinates
+// --------------------------------------------------
+
 async function searchPlace(query) {
-  const url = new URL(
-    "https://nominatim.openstreetmap.org/search"
-  );
-
-  url.searchParams.set("q", query);
-  url.searchParams.set("format", "jsonv2");
-  url.searchParams.set("limit", "1");
-  url.searchParams.set("countrycodes", "in");
-
-  const data = await nominatimRequest(url.toString());
+  const data = await locationIQRequest("search", {
+    q: query,
+    limit: 1,
+    countrycodes: "in",
+    addressdetails: 1,
+  });
 
   if (!Array.isArray(data) || data.length === 0) {
     return null;
@@ -198,6 +329,10 @@ async function searchPlace(query) {
   };
 }
 
+// --------------------------------------------------
+// GEOCODE PLACE
+// --------------------------------------------------
+
 async function geocodePlace(place, district = "") {
   const cleanPlace = String(place || "").trim();
   const cleanDistrict = String(district || "").trim();
@@ -205,14 +340,17 @@ async function geocodePlace(place, district = "") {
   if (!cleanPlace) return null;
 
   const coordinates = parseCoordinates(cleanPlace);
+
   if (coordinates) return coordinates;
 
   const cacheKey = normalizeKey(
-    `${cleanPlace}, ${cleanDistrict}, Punjab, India`
+    `forward:${cleanPlace}, ${cleanDistrict}, Punjab, India`
   );
 
-  if (geocodeCache.has(cacheKey)) {
-    return geocodeCache.get(cacheKey);
+  const cached = getCachedValue(cacheKey);
+
+  if (cached) {
+    return cached;
   }
 
   const specialNames = getMarketSearchNames(cleanPlace);
@@ -238,6 +376,7 @@ async function geocodePlace(place, district = "") {
 
   // If a market includes a sub-location in parentheses,
   // search that location separately.
+
   const bracketMatch = cleanPlace.match(/\(([^)]+)\)/);
 
   if (bracketMatch?.[1]) {
@@ -253,14 +392,13 @@ async function geocodePlace(place, district = "") {
       const result = await searchPlace(query);
 
       if (result) {
-        geocodeCache.set(cacheKey, result);
+        setCachedValue(cacheKey, result);
         return result;
       }
     } catch (error) {
       lastNetworkError = error;
 
-      // Stop further searches if the map service is failing.
-      // Repeatedly querying a broken service won't help.
+      // Stop further searches if the location service fails.
       break;
     }
   }
@@ -272,22 +410,31 @@ async function geocodePlace(place, district = "") {
   }
 
   // Do not cache unsuccessful searches.
-  // A later request may succeed or use a corrected name.
   return null;
 }
 
+// --------------------------------------------------
+// REVERSE GEOCODING
+// GPS Coordinates -> Readable Location
+// --------------------------------------------------
+
 async function reverseGeocode(lat, lon) {
-  const url = new URL(
-    "https://nominatim.openstreetmap.org/reverse"
-  );
+  // Round coordinates for effective cache matching.
+  const cacheKey = `reverse:${lat.toFixed(5)},${lon.toFixed(5)}`;
 
-  url.searchParams.set("lat", String(lat));
-  url.searchParams.set("lon", String(lon));
-  url.searchParams.set("format", "jsonv2");
-  url.searchParams.set("zoom", "10");
-  url.searchParams.set("addressdetails", "1");
+  const cached = getCachedValue(cacheKey);
 
-  const data = await nominatimRequest(url.toString());
+  if (cached) {
+    return cached;
+  }
+
+  const data = await locationIQRequest("reverse", {
+    lat,
+    lon,
+    zoom: 10,
+    addressdetails: 1,
+  });
+
   const address = data.address || {};
 
   const locality =
@@ -303,6 +450,7 @@ async function reverseGeocode(lat, lon) {
   const district =
     address.state_district ||
     address.district ||
+    address.county ||
     "";
 
   const locationName = [locality, district]
@@ -316,12 +464,20 @@ async function reverseGeocode(lat, lon) {
     )
     .join(", ");
 
-  return {
+  const location = {
     locationName: locationName || data.display_name || "",
     lat,
     lon,
   };
+
+  setCachedValue(cacheKey, location);
+
+  return location;
 }
+
+// --------------------------------------------------
+// OSRM ROAD ROUTING
+// --------------------------------------------------
 
 async function getRoadRoute(start, destination) {
   const url =
@@ -381,15 +537,22 @@ async function getRoadRoute(start, destination) {
   }
 
   throw new Error(
-    lastError?.message || "Road route could not be calculated."
+    lastError?.message ||
+      "Road route could not be calculated."
   );
 }
+
+// --------------------------------------------------
+// MAIN API HANDLER
+// --------------------------------------------------
 
 export async function POST(request) {
   try {
     const body = await request.json();
 
-    // ACTION 1: GPS coordinates to a readable location.
+    // ACTION 1:
+    // GPS coordinates -> Readable location.
+
     if (body.action === "reverseGeocode") {
       const coordinates = parseCoordinates(body.origin);
 
@@ -414,7 +577,9 @@ export async function POST(request) {
       });
     }
 
-    // ACTION 2: Calculate road routes to mandis.
+    // ACTION 2:
+    // Calculate road routes to mandis.
+
     const origin = String(body.origin || "").trim();
     const district = String(body.district || "").trim();
     const markets = body.markets;
@@ -464,6 +629,7 @@ export async function POST(request) {
     const routeErrors = {};
 
     // Keep requests sequential to respect the geocoding service.
+
     for (const rawMarket of markets) {
       const market = String(rawMarket || "").trim();
 
@@ -477,16 +643,23 @@ export async function POST(request) {
 
         if (!destination) {
           unavailable.push(market);
+
           routeErrors[market] =
             `Could not find "${market}" or its alternate search names on the map.`;
+
           continue;
         }
 
-        routes[market] = await getRoadRoute(start, destination);
+        routes[market] = await getRoadRoute(
+          start,
+          destination
+        );
       } catch (error) {
         unavailable.push(market);
+
         routeErrors[market] =
-          error.message || "Unable to calculate the road route.";
+          error.message ||
+          "Unable to calculate the road route.";
       }
     }
 
