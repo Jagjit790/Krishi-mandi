@@ -8,6 +8,7 @@ import CropSelector from "./Components/CropSelector";
 import PriceTrendChart from "./Components/PriceTrendChart";
 import MarketRecords from "./Components/MarketRecords";
 import MandiComparison from "./Components/MandiComparison";
+import { useAuth } from "@/app/context/AuthContext";
 
 import {
   districts,
@@ -67,6 +68,7 @@ export default function MandiPriceSearch() {
   const [message, setMessage] = useState("");
   const [total, setTotal] = useState(null);
   const [locationMessage, setLocationMessage] = useState("");
+  const { user } = useAuth();
 
   useEffect(() => {
     // Reset previous crop selection and results
@@ -131,58 +133,90 @@ export default function MandiPriceSearch() {
     return () => controller.abort();
   }, [district]);
 
-  async function searchPrices(
-    searchCrop = crop.trim(),
-    searchDistrict = district
-  ) {
-    if (!searchCrop || !searchDistrict) {
-      setStatus("error");
-      setMessage("Please select both a crop and a district.");
-      setRecords([]);
-      return;
-    }
-
-    setStatus("loading");
-    setMessage("");
-    setLocationMessage("");
+  
+async function searchPrices(
+  searchCrop = crop.trim(),
+  searchDistrict = district
+) {
+  if (!searchCrop || !searchDistrict) {
+    setStatus("error");
+    setMessage("Please select both a crop and a district.");
     setRecords([]);
-    setTotal(null);
+    return;
+  }
 
-    const params = new URLSearchParams();
+  setStatus("loading");
+  setMessage("");
+  setLocationMessage("");
+  setRecords([]);
+  setTotal(null);
 
-    if (searchCrop) params.set("crop", searchCrop);
+  const params = new URLSearchParams();
 
-    if (searchDistrict) {
-      params.set("district", getApiDistrict(searchDistrict));
+  if (searchCrop) params.set("crop", searchCrop);
+
+  if (searchDistrict) {
+    params.set("district", getApiDistrict(searchDistrict));
+  }
+
+  try {
+    const response = await fetch(
+      `/api/mandi-prices?${params.toString()}`
+    );
+
+    const data = await response.json();
+
+    if (!response.ok || !data.success) {
+      throw new Error(data.error || "Unable to load market prices.");
     }
 
-    try {
-      const response = await fetch(
-        `/api/mandi-prices?${params.toString()}`
+    // Display the existing search results
+    setRecords(data.records || []);
+    setTotal(data.total ?? null);
+    setStatus(data.records?.length ? "success" : "empty");
+
+    if (!data.records?.length) {
+      setMessage(
+        "No matching records were returned. Try another crop or district."
       );
+    }
 
-      const data = await response.json();
+    // Automatically save the successful search
+    try {
+      const saveResponse = await fetch("/api/crops/save-search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          crop: searchCrop,
+          district: searchDistrict,
+          krishiId: user?.krishiId || "GUEST",
+          farmerName: user?.name || "Guest Farmer",
+          records: data.records || [],
+        }),
+      });
 
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || "Unable to load market prices.");
-      }
+      const saveData = await saveResponse.json();
 
-      setRecords(data.records || []);
-      setTotal(data.total ?? null);
-      setStatus(data.records?.length ? "success" : "empty");
-
-      if (!data.records?.length) {
-        setMessage(
-          "No matching records were returned. Try another crop or district."
+      if (!saveResponse.ok || !saveData.success) {
+        console.error(
+          "Unable to save crop search:",
+          saveData.error
         );
       }
-    } catch (error) {
-      setStatus("error");
-      setMessage(
-        error.message || "Something went wrong. Please try again."
-      );
+    } catch (saveError) {
+      console.error("Crop search saving failed:", saveError);
     }
+
+  } catch (error) {
+    setStatus("error");
+    setMessage(
+      error.message || "Something went wrong. Please try again."
+    );
   }
+}
+
 
   function handleSearch(event) {
     event.preventDefault();
