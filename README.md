@@ -253,10 +253,10 @@ The production deployment requires the appropriate environment variables to be c
 The Cloudflare Worker must also be deployed and configured with the required government API credentials and proxy secret.
 
 ## Contributors
-Jagjit Singh - [https://github.com/Jagjit790]
-Mohit Beetan - [https://github.com/MohitBeetan]
-Alok Kumar - [https://github.com/Alokkumar12345]
-Abhishek Jadon -[https://github.com/Abhishek99267]
+- Jagjit Singh - [https://github.com/Jagjit790]
+- Mohit Beetan - [https://github.com/MohitBeetan]
+- Alok Kumar - [https://github.com/Alokkumar12345]
+- Abhishek Jadon -[https://github.com/Abhishek99267]
 
 ## Future Improvements
 
